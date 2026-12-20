@@ -48,7 +48,14 @@ pub fn attach_parent_console() -> bool {
         extern "system" {
             fn AttachConsole(dw_process_id: u32) -> i32;
             fn SetStdHandle(n_std_handle: u32, h_handle: *mut c_void) -> i32;
+            fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+            fn GetFileType(h_file: *mut c_void) -> u32;
         }
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const FILE_TYPE_UNKNOWN: u32 = 0;
+        let handle_usable = |h: *mut c_void| -> bool {
+            !h.is_null() && h as isize != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN
+        };
         #[link(name = "kernel32")]
         extern "system" {
             fn CreateFileW(
@@ -61,8 +68,14 @@ pub fn attach_parent_console() -> bool {
                 h_template_file: *mut c_void,
             ) -> *mut c_void;
         }
-        if AttachConsole(0xFFFF_FFFF) != 0 {
+        let attached = AttachConsole(0xFFFF_FFFF) != 0;
+        if attached {
+            // Keep any inherited/redirected stdout or stderr (pipes, files); only
+            // bind to the console output when the handle is unusable.
             for std_handle in [0xFFFF_FFF5u32, 0xFFFF_FFF4u32] {
+                if handle_usable(GetStdHandle(std_handle)) {
+                    continue;
+                }
                 let name_w: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
                 let h = CreateFileW(
                     name_w.as_ptr(),
@@ -73,13 +86,14 @@ pub fn attach_parent_console() -> bool {
                     0,
                     std::ptr::null_mut(),
                 );
-                if h as isize != -1 && !h.is_null() {
+                if h as isize != INVALID_HANDLE_VALUE && !h.is_null() {
                     SetStdHandle(std_handle, h);
                 }
             }
-            return true;
         }
-        false
+        attached
+            || handle_usable(GetStdHandle(0xFFFF_FFF5u32))
+            || handle_usable(GetStdHandle(0xFFFF_FFF4u32))
     }
 }
 
