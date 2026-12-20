@@ -6,7 +6,7 @@ mod capture;
 mod document;
 mod platform;
 
-use std::io::{IsTerminal, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,6 +65,9 @@ struct ShotArgs {
 struct EditArgs {
     file: Option<PathBuf>,
     stdin: bool,
+    /// True when `-` was passed explicitly, so an empty stdin is an error
+    /// rather than an invitation to open the empty editor.
+    explicit_stdin: bool,
     name: Option<String>,
     save_path: Option<PathBuf>,
 }
@@ -198,8 +201,9 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
     let stdin_requested = match &file_arg {
         Some(f) if f == "-" => true,
         Some(_) => false,
-        None => !std::io::stdin().is_terminal(),
+        None => platform::stdin_is_piped(),
     };
+    let explicit_stdin = matches!(&file_arg, Some(f) if f == "-");
     let file = match file_arg {
         Some(f) if f == "-" => None,
         Some(f) => Some(expand_tilde(&f)),
@@ -242,6 +246,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
     Ok(Action::Edit(EditArgs {
         file,
         stdin: stdin_requested,
+        explicit_stdin,
         name,
         save_path,
     }))
@@ -418,8 +423,12 @@ fn run_edit(args: EditArgs, console: bool) -> i32 {
             return 1;
         }
         if buf.is_empty() {
-            report_error("Nothing was piped on stdin", console);
-            return 1;
+            if args.explicit_stdin {
+                report_error("Nothing was piped on stdin", console);
+                return 1;
+            }
+            // A launcher handed us an empty pipe; just start with an empty editor.
+            return launch_editor(None, console);
         }
         match document::image_from_rgba_bytes(&buf) {
             Ok(img) => {

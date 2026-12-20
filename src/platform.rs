@@ -97,6 +97,28 @@ pub fn attach_parent_console() -> bool {
     }
 }
 
+/// True when standard input is a pipe or a redirected file (so an image may be
+/// arriving on stdin). A GUI-subsystem process launched from Explorer has no
+/// stdin handle at all; that must count as "interactive", not as piped input.
+pub fn stdin_is_piped() -> bool {
+    unsafe {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetStdHandle(n_std_handle: u32) -> *mut c_void;
+            fn GetFileType(h_file: *mut c_void) -> u32;
+        }
+        const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10 as u32
+        const FILE_TYPE_DISK: u32 = 1;
+        const FILE_TYPE_PIPE: u32 = 3;
+        let h = GetStdHandle(STD_INPUT_HANDLE);
+        if h.is_null() || h as isize == -1 {
+            return false;
+        }
+        let t = GetFileType(h);
+        t == FILE_TYPE_PIPE || t == FILE_TYPE_DISK
+    }
+}
+
 /// Save an RGBA image, picking the encoder from the file extension.
 pub fn save_rgba(img: &image::RgbaImage, path: &Path) -> Result<(), String> {
     let ext = path
