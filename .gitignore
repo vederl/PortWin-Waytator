@@ -1,0 +1,7 @@
+/target
+/dist
+*.pdb
+*.exe
+!scripts/*.ps1
+.DS_Store
+Thumbs.db
