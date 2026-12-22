@@ -2,6 +2,8 @@
 
 A native Windows port of [waytator](https://github.com/adewale/waytator) — a small screenshot, annotation and image editing app that lives in a single window and is driven from the keyboard.
 
+Ported by https://github.com/vederl
+
 The original app is Linux-only (GTK4 / libadwaita / Wayland / PipeWire). This port keeps the same tools, shortcuts, colour palette, default folders and command line interface, and reimplements them with Rust, `eframe`/`egui`, Win32 GDI screen capture and the Windows clipboard.
 
 Licensed under GPL-3.0-or-later, same as upstream.
@@ -101,14 +103,18 @@ ffmpeg -i clip.mp4 -frames:v 1 -f image2pipe -vcodec png - | waytator -
 
 ```text
 src/
-  main.rs      command line parsing, screenshot/record flows, editor launch
-  app.rs       egui application: toolbar, tabs, panels, file actions, undo/redo
-  canvas.rs    canvas input (pointer tools, crop, pan, zoom) and shape preview rendering
-  document.rs  document model, software renderer for export, colour adjustment, transforms
-  capture.rs   Win32 GDI screen capture and the interactive region overlay
-  platform.rs  paths, timestamps, clipboard, console attachment, ffmpeg recording
+  main.rs       command line parsing, screenshot/record flows, editor launch
+  app.rs        editor state, tools, colour pipeline, file actions, undo/redo, shortcuts
+  overlay.rs    floating overlay: top bar pills, zoom pill, bottom dock, menus, dialogs
+  colorpanel.rs Color tool panel: Adjust dials, Looks strip, Effects, value ruler
+  ui.rs         shared overlay primitives: translucent pills, buttons, menus
+  icons.rs      embedded pre-rasterised UI icons
+  canvas.rs     canvas input (pointer tools, crop, pan, zoom) and shape preview rendering
+  document.rs   document model, software renderer for export, colour adjustment, transforms
+  capture.rs    Win32 GDI screen capture and the interactive region overlay
+  platform.rs   paths, timestamps, clipboard, console attachment, ffmpeg recording
 tests/
-  cli.rs       command line behaviour tests
+  cli.rs        command line behaviour tests
 ```
 
 The editor preview and the exported image share one document model: `document.rs` renders shapes, mosaic blur, text and colour adjustments into pixels for saving/copying, while `canvas.rs` draws the same shapes with egui primitives for a live preview.
@@ -120,4 +126,4 @@ The editor preview and the exported image share one document model: `document.rs
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE). Waytator is originally by Adéwale (upstream project); this is an independent Windows port.
+GPL-3.0-or-later. See [LICENSE](LICENSE). Waytator is originally by Adéwale (upstream project); this Windows port is ported by https://github.com/vederl.

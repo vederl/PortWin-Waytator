@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use egui::{pos2, vec2, Color32, Pos2, Rect, Vec2};
 use image::{imageops, Rgba, RgbaImage};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Tool {
     Pan,
     Select,
@@ -22,13 +22,14 @@ pub enum Tool {
     Circle,
     Line,
     Arrow,
+    Ocr,
     Text,
     Blur,
     Color,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 14] = [
         Tool::Pan,
         Tool::Select,
         Tool::Transform,
@@ -39,26 +40,28 @@ impl Tool {
         Tool::Circle,
         Tool::Line,
         Tool::Arrow,
+        Tool::Ocr,
         Tool::Text,
         Tool::Blur,
         Tool::Color,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn index(self) -> usize {
         match self {
-            Tool::Pan => "Pan",
-            Tool::Select => "Select",
-            Tool::Transform => "Transform",
-            Tool::Brush => "Brush",
-            Tool::Highlighter => "Highlighter",
-            Tool::Eraser => "Eraser",
-            Tool::Rectangle => "Rectangle",
-            Tool::Circle => "Circle",
-            Tool::Line => "Line",
-            Tool::Arrow => "Arrow",
-            Tool::Text => "Text",
-            Tool::Blur => "Blur",
-            Tool::Color => "Color",
+            Tool::Pan => 0,
+            Tool::Select => 1,
+            Tool::Transform => 2,
+            Tool::Brush => 3,
+            Tool::Highlighter => 4,
+            Tool::Eraser => 5,
+            Tool::Rectangle => 6,
+            Tool::Circle => 7,
+            Tool::Line => 8,
+            Tool::Arrow => 9,
+            Tool::Ocr => 10,
+            Tool::Text => 11,
+            Tool::Blur => 12,
+            Tool::Color => 13,
         }
     }
 
@@ -75,27 +78,66 @@ impl Tool {
             Tool::Circle => 'o',
             Tool::Line => 'l',
             Tool::Arrow => 'a',
+            Tool::Ocr => 'g',
             Tool::Text => 't',
             Tool::Blur => 'u',
             Tool::Color => 'k',
         }
     }
 
-    pub fn hint(self) -> &'static str {
+    pub fn is_shape(self) -> bool {
+        matches!(self, Tool::Rectangle | Tool::Circle | Tool::Line | Tool::Arrow)
+    }
+
+    pub fn is_non_drawing(self) -> bool {
+        matches!(self, Tool::Pan | Tool::Select | Tool::Transform | Tool::Ocr | Tool::Color)
+    }
+
+    pub fn has_size_control(self) -> bool {
+        !self.is_non_drawing()
+    }
+
+    /// Text keeps its own spinner; everything else with a size gets presets.
+    pub fn has_size_presets(self) -> bool {
+        self.has_size_control() && self != Tool::Text
+    }
+
+    pub fn has_stroke_color(self) -> bool {
+        matches!(
+            self,
+            Tool::Brush
+                | Tool::Highlighter
+                | Tool::Rectangle
+                | Tool::Circle
+                | Tool::Line
+                | Tool::Arrow
+                | Tool::Text
+        )
+    }
+
+    pub fn has_fill_color(self) -> bool {
+        matches!(self, Tool::Rectangle | Tool::Circle)
+    }
+
+    /// Default size for the tool, matching upstream waytator-stroke.c.
+    pub fn default_width(self) -> f32 {
         match self {
-            Tool::Pan => "Drag to pan. Scroll to zoom.",
-            Tool::Select => "Click an annotation to select and drag it. Delete removes it.",
-            Tool::Transform => "Drag to mark a crop, then use the Transform panel.",
-            Tool::Brush => "Draw a freehand stroke. Hold Shift to constrain.",
-            Tool::Highlighter => "Draw a translucent highlight.",
-            Tool::Eraser => "Drag over annotations to erase them.",
-            Tool::Rectangle => "Drag to draw a rectangle. Hold Shift for a square.",
-            Tool::Circle => "Drag to draw an ellipse. Hold Shift for a circle.",
-            Tool::Line => "Drag to draw a line. Hold Shift to snap to 45 degrees.",
-            Tool::Arrow => "Drag to draw an arrow. Hold Shift to snap to 45 degrees.",
-            Tool::Text => "Click to place text, type, Enter to commit, Esc to cancel.",
-            Tool::Blur => "Drag over a region to pixelate it.",
-            Tool::Color => "Adjust the whole image. Enter applies, Esc reverts.",
+            Tool::Pan | Tool::Select | Tool::Transform | Tool::Ocr | Tool::Color => 0.0,
+            Tool::Highlighter => 24.0,
+            Tool::Eraser => 28.0,
+            Tool::Rectangle | Tool::Circle | Tool::Line | Tool::Arrow | Tool::Brush => 8.0,
+            Tool::Blur => 32.0,
+            Tool::Text => 24.0,
+        }
+    }
+
+    /// Thin / medium / thick presets in pixels.
+    pub fn size_presets(self) -> [f32; 3] {
+        match self {
+            Tool::Highlighter => [16.0, 24.0, 40.0],
+            Tool::Eraser => [16.0, 28.0, 48.0],
+            Tool::Blur => [20.0, 32.0, 56.0],
+            _ => [8.0, 14.0, 24.0],
         }
     }
 }
@@ -148,7 +190,15 @@ pub enum ShapeKind {
         a: Pos2,
         b: Pos2,
         block: u32,
+        style: BlurStyle,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BlurStyle {
+    #[default]
+    Blur,
+    Pixelate,
 }
 
 #[derive(Clone, Debug)]
@@ -687,13 +737,65 @@ pub fn render_to_rgba(base: &RgbaImage, shapes: &[Shape]) -> RgbaImage {
                     }
                 }
             }
-            ShapeKind::Blur { a, b, block } => {
+            ShapeKind::Blur { a, b, block, style } => {
                 let r = Shape::rect_from(*a, *b);
-                mosaic(&mut out, base, r, *block);
+                match style {
+                    BlurStyle::Pixelate => mosaic(&mut out, base, r, *block),
+                    BlurStyle::Blur => blur_region(&mut out, base, r, *block),
+                }
             }
         }
     }
     out
+}
+
+/// Soft box blur of `rect`, reading pixels from `source` so overlapping shapes
+/// stay independent. Exported images use this for the Blur variant of the tool.
+fn blur_region(img: &mut RgbaImage, source: &RgbaImage, rect: Rect, block: u32) {
+    let radius = (block / 3).clamp(2, 24) as i32;
+    let x0 = rect.min.x.floor().max(0.0) as i32;
+    let y0 = rect.min.y.floor().max(0.0) as i32;
+    let x1 = rect.max.x.ceil().min(img.width() as f32) as i32;
+    let y1 = rect.max.y.ceil().min(img.height() as f32) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let sw = source.width() as i32;
+    let sh = source.height() as i32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let mut sum = [0u32; 4];
+            let mut n = 0u32;
+            let step = (radius / 3).max(1);
+            let mut yy = y - radius;
+            while yy <= y + radius {
+                let sy = yy.clamp(0, sh - 1);
+                let mut xx = x - radius;
+                while xx <= x + radius {
+                    let sx = xx.clamp(0, sw - 1);
+                    let p = source.get_pixel(sx as u32, sy as u32);
+                    for i in 0..4 {
+                        sum[i] += p[i] as u32;
+                    }
+                    n += 1;
+                    xx += step;
+                }
+                yy += step;
+            }
+            if n > 0 {
+                img.put_pixel(
+                    x as u32,
+                    y as u32,
+                    Rgba([
+                        (sum[0] / n) as u8,
+                        (sum[1] / n) as u8,
+                        (sum[2] / n) as u8,
+                        (sum[3] / n) as u8,
+                    ]),
+                );
+            }
+        }
+    }
 }
 
 /// Mosaic preview used in egui: returns (image-space rect, colour) tiles.
@@ -723,77 +825,207 @@ pub fn mosaic_tiles(base: &RgbaImage, a: Pos2, b: Pos2, block: u32) -> Vec<(Rect
 }
 
 // ---------------------------------------------------------------------------
-// Colour adjustments ("Color" tool)
+// Colour adjustments ("Color" tool) — faithful port of upstream waytator-color.c
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Adjust {
-    pub brightness: f32,
-    pub contrast: f32,
-    pub saturation: f32,
-    pub warmth: f32,
-    pub tint: f32,
-    pub hue: f32,
-    pub grayscale: f32,
-    pub sepia: f32,
-    pub invert: bool,
-    pub posterize: u8,
+const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
+const AUTO_CLIP: f64 = 0.005;
+const THRESHOLD_SLOPE: f32 = 2000.0;
+
+pub const THRESHOLD_MIN: i32 = 1;
+pub const THRESHOLD_MAX: i32 = 99;
+pub const THRESHOLD_DEFAULT: i32 = 50;
+pub const LEVELS_MIN: i32 = 2;
+pub const LEVELS_MAX: i32 = 8;
+pub const LEVELS_DEFAULT: i32 = 4;
+
+/// `out = matrix * in + offset`, then clamped to 0..1. Alpha is untouched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorMatrix {
+    pub m: [[f64; 3]; 3],
+    pub offset: [f64; 3],
 }
 
-impl Default for Adjust {
-    fn default() -> Self {
+impl ColorMatrix {
+    pub fn identity() -> Self {
         Self {
-            brightness: 0.0,
-            contrast: 0.0,
-            saturation: 0.0,
-            warmth: 0.0,
-            tint: 0.0,
-            hue: 0.0,
-            grayscale: 0.0,
-            sepia: 0.0,
-            invert: false,
-            posterize: 0,
+            m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            offset: [0.0; 3],
         }
     }
-}
 
-impl Adjust {
+    pub fn rows(rows: [[f64; 3]; 3]) -> Self {
+        Self { m: rows, offset: [0.0; 3] }
+    }
+
+    pub fn grayscale() -> Self {
+        Self::rows([LUMA, LUMA, LUMA])
+    }
+
+    pub fn invert() -> Self {
+        Self {
+            m: [[-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+            offset: [1.0; 3],
+        }
+    }
+
     pub fn is_identity(&self) -> bool {
-        *self == Self::default()
+        for i in 0..3 {
+            if self.offset[i].abs() > 1e-9 {
+                return false;
+            }
+            for j in 0..3 {
+                let want = if i == j { 1.0 } else { 0.0 };
+                if (self.m[i][j] - want).abs() > 1e-9 {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
-    pub fn apply_look(&mut self, look: Look) {
-        match look {
-            Look::Vivid => {
-                self.saturation = 40.0;
-                self.contrast = 18.0;
+    /// `self` first, then `second`, as one matrix.
+    pub fn then(&mut self, second: &ColorMatrix) {
+        let mut result = ColorMatrix::identity();
+        for i in 0..3 {
+            result.offset[i] = second.offset[i];
+            for j in 0..3 {
+                result.m[i][j] = 0.0;
+                for k in 0..3 {
+                    result.m[i][j] += second.m[i][k] * self.m[k][j];
+                }
+                result.offset[i] += second.m[i][j] * self.offset[j];
             }
-            Look::Warm => {
-                self.warmth = 45.0;
-                self.brightness = 4.0;
-            }
-            Look::Cool => {
-                self.warmth = -45.0;
-                self.tint = -8.0;
-            }
-            Look::Fade => {
-                self.contrast = -25.0;
-                self.brightness = 10.0;
-                self.saturation = -30.0;
-            }
-            Look::Noir => {
-                self.grayscale = 100.0;
-                self.contrast = 22.0;
-            }
-            Look::Sepia => {
-                self.sepia = 100.0;
+        }
+        *self = result;
+    }
+
+    /// The matrix only part of the way from leaving the image alone.
+    pub fn mix(&mut self, fraction: f64) {
+        for i in 0..3 {
+            self.offset[i] *= fraction;
+            for j in 0..3 {
+                self.m[i][j] = if i == j { 1.0 - fraction } else { 0.0 } + self.m[i][j] * fraction;
             }
         }
     }
 }
+
+/// Six dials, each 0 leaves the image as it is. Hue runs -180..180.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct ColorAdjust {
+    pub brightness: f64,
+    pub contrast: f64,
+    pub saturation: f64,
+    pub temperature: f64,
+    pub tint: f64,
+    pub hue: f64,
+}
+
+impl ColorAdjust {
+    pub fn is_identity(&self) -> bool {
+        self.brightness == 0.0
+            && self.contrast == 0.0
+            && self.saturation == 0.0
+            && self.temperature == 0.0
+            && self.tint == 0.0
+            && self.hue == 0.0
+    }
+
+    pub fn field(&self, dial: usize) -> f64 {
+        match dial {
+            0 => self.brightness,
+            1 => self.contrast,
+            2 => self.saturation,
+            3 => self.temperature,
+            4 => self.tint,
+            _ => self.hue,
+        }
+    }
+
+    pub fn field_mut(&mut self, dial: usize) -> &mut f64 {
+        match dial {
+            0 => &mut self.brightness,
+            1 => &mut self.contrast,
+            2 => &mut self.saturation,
+            3 => &mut self.temperature,
+            4 => &mut self.tint,
+            _ => &mut self.hue,
+        }
+    }
+
+    pub fn matrix(&self) -> ColorMatrix {
+        let temperature = self.temperature.clamp(-100.0, 100.0) / 100.0;
+        let tint = self.tint.clamp(-100.0, 100.0) / 100.0;
+        let brightness = self.brightness.clamp(-100.0, 100.0) / 100.0;
+        let contrast = 4.0_f64.powf(self.contrast.clamp(-100.0, 100.0) / 100.0);
+        let saturation = 1.0 + self.saturation.clamp(-100.0, 100.0) / 100.0;
+        let hue = self.hue.clamp(-180.0, 180.0).to_radians();
+        let cos_hue = hue.cos();
+        let sin_hue = hue.sin();
+
+        // White balance first, as a camera would.
+        let mut matrix = ColorMatrix::identity();
+        matrix.m[0][0] = 1.0 + 0.25 * temperature;
+        matrix.m[1][1] = 1.0 - 0.25 * tint;
+        matrix.m[2][2] = 1.0 - 0.25 * temperature;
+
+        // Brightness lifts or lowers every channel; contrast spreads about mid grey.
+        let mut step = ColorMatrix::identity();
+        for i in 0..3 {
+            step.m[i][i] = contrast;
+            step.offset[i] = 0.5 - 0.5 * contrast + 0.5 * brightness;
+        }
+        matrix.then(&step);
+
+        // Towards or away from the pixel's own grey.
+        let mut step = ColorMatrix::identity();
+        for i in 0..3 {
+            for j in 0..3 {
+                step.m[i][j] = (1.0 - saturation) * LUMA[j] + if i == j { saturation } else { 0.0 };
+            }
+        }
+        matrix.then(&step);
+
+        // Hue rotation, the same matrix as SVG's hueRotate.
+        if hue != 0.0 {
+            let rows = [
+                [
+                    0.213 + cos_hue * 0.787 - sin_hue * 0.213,
+                    0.715 - cos_hue * 0.715 - sin_hue * 0.715,
+                    0.072 - cos_hue * 0.072 + sin_hue * 0.928,
+                ],
+                [
+                    0.213 - cos_hue * 0.213 + sin_hue * 0.143,
+                    0.715 + cos_hue * 0.285 + sin_hue * 0.140,
+                    0.072 - cos_hue * 0.072 - sin_hue * 0.283,
+                ],
+                [
+                    0.213 - cos_hue * 0.213 - sin_hue * 0.787,
+                    0.715 - cos_hue * 0.715 + sin_hue * 0.715,
+                    0.072 + cos_hue * 0.928 + sin_hue * 0.072,
+                ],
+            ];
+            let step = ColorMatrix::rows(rows);
+            matrix.then(&step);
+        }
+        matrix
+    }
+}
+
+/// Dials in the order the Color panel shows them.
+pub const COLOR_DIALS: [(&str, &str, i32, &str); 6] = [
+    ("Brightness", "color_brightness", 100, ""),
+    ("Contrast", "color", 100, ""),
+    ("Saturation", "color_saturation", 100, ""),
+    ("Warmth", "color_warmth", 100, ""),
+    ("Tint", "color_tint", 100, ""),
+    ("Hue", "color_hue", 180, "°"),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Look {
+    Original,
     Vivid,
     Warm,
     Cool,
@@ -803,7 +1035,8 @@ pub enum Look {
 }
 
 impl Look {
-    pub const ALL: [Look; 6] = [
+    pub const ALL: [Look; 7] = [
+        Look::Original,
         Look::Vivid,
         Look::Warm,
         Look::Cool,
@@ -811,8 +1044,10 @@ impl Look {
         Look::Noir,
         Look::Sepia,
     ];
+
     pub fn label(self) -> &'static str {
         match self {
+            Look::Original => "Original",
             Look::Vivid => "Vivid",
             Look::Warm => "Warm",
             Look::Cool => "Cool",
@@ -821,126 +1056,315 @@ impl Look {
             Look::Sepia => "Sepia",
         }
     }
-}
 
-fn rgb_to_hsv(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
-    let mut h = if d <= 1e-6 {
-        0.0
-    } else if max == r {
-        60.0 * (((g - b) / d) % 6.0)
-    } else if max == g {
-        60.0 * ((b - r) / d + 2.0)
-    } else {
-        60.0 * ((r - g) / d + 4.0)
-    };
-    if h < 0.0 {
-        h += 360.0;
+    /// The look at full strength.
+    pub fn matrix(self) -> ColorMatrix {
+        let sepia = [
+            [0.393, 0.769, 0.189],
+            [0.349, 0.686, 0.168],
+            [0.272, 0.534, 0.131],
+        ];
+        let mut adjust = ColorAdjust::default();
+        match self {
+            Look::Original => return ColorMatrix::identity(),
+            Look::Vivid => {
+                adjust.saturation = 35.0;
+                adjust.contrast = 15.0;
+            }
+            Look::Warm => {
+                adjust.temperature = 40.0;
+                adjust.saturation = 6.0;
+            }
+            Look::Cool => {
+                adjust.temperature = -40.0;
+            }
+            Look::Fade => {
+                adjust.contrast = -35.0;
+                adjust.brightness = 8.0;
+                adjust.saturation = -25.0;
+            }
+            Look::Noir => {
+                let mut m = ColorMatrix::grayscale();
+                adjust.contrast = 45.0;
+                adjust.brightness = -6.0;
+                m.then(&adjust.matrix());
+                return m;
+            }
+            Look::Sepia => return ColorMatrix::rows(sepia),
+        }
+        adjust.matrix()
     }
-    let s = if max <= 1e-6 { 0.0 } else { d / max };
-    (h, s, max)
 }
 
-fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
-    let h = ((h % 360.0) + 360.0) % 360.0;
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r, g, b) = match (h / 60.0) as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Effect {
+    Grayscale,
+    BlackWhite,
+    Posterize,
+    Invert,
+}
+
+impl Effect {
+    pub const ALL: [Effect; 4] = [Effect::Grayscale, Effect::BlackWhite, Effect::Posterize, Effect::Invert];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Effect::Grayscale => "Grayscale",
+            Effect::BlackWhite => "Black & white",
+            Effect::Posterize => "Posterize",
+            Effect::Invert => "Invert",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Effect::Grayscale => "effect_grayscale",
+            Effect::BlackWhite => "effect_black_white",
+            Effect::Posterize => "effect_posterize",
+            Effect::Invert => "effect_invert",
+        }
+    }
+
+    pub fn has_setting(self) -> bool {
+        matches!(self, Effect::BlackWhite | Effect::Posterize)
+    }
+}
+
+/// Everything the Color tool can be set to before it is applied.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColorEdit {
+    pub automatic: bool,
+    pub adjust: ColorAdjust,
+    pub look: Look,
+    pub strength: i32,
+    pub effects: [bool; 4],
+    pub threshold: i32,
+    pub levels: i32,
+}
+
+impl Default for ColorEdit {
+    fn default() -> Self {
+        Self {
+            automatic: false,
+            adjust: ColorAdjust::default(),
+            look: Look::Original,
+            strength: 100,
+            effects: [false; 4],
+            threshold: THRESHOLD_DEFAULT,
+            levels: LEVELS_DEFAULT,
+        }
+    }
+}
+
+impl ColorEdit {
+    pub fn is_default(&self) -> bool {
+        !self.automatic && self.look == Look::Original && self.adjust.is_identity() && !self.effects.iter().any(|e| *e)
+    }
+
+    /// The edit the Looks thumbnails preview: fixed strength, look varied.
+    fn for_look(&self, look: Look) -> ColorEdit {
+        let mut e = self.clone();
+        e.strength = 100;
+        e.look = look;
+        e
+    }
+}
+
+/// What an edit does to pixels: matrix, then posterize, then black & white, then invert.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorStage {
+    pub matrix: ColorMatrix,
+    pub levels: i32,
+    pub threshold: i32,
+    pub invert: bool,
+}
+
+impl ColorStage {
+    pub fn is_identity(&self) -> bool {
+        self.levels == 0 && self.threshold == 0 && !self.invert && self.matrix.is_identity()
+    }
+}
+
+/// Each channel stretched so its darkest and lightest bits reach black and white,
+/// ignoring half a percent of outliers at either end.
+pub fn auto_matrix(base: &RgbaImage) -> ColorMatrix {
+    let mut counts = [[0u64; 256]; 3];
+    let mut total = 0u64;
+    for p in base.pixels() {
+        let a = p[3] as u32;
+        if a == 0 {
+            continue;
+        }
+        for c in 0..3 {
+            let v = if a == 255 {
+                p[c] as u32
+            } else {
+                ((p[c] as u32 * 255 + a / 2) / a).min(255)
+            };
+            counts[c][v as usize] += 1;
+        }
+        total += 1;
+    }
+    let mut matrix = ColorMatrix::identity();
+    if total == 0 {
+        return matrix;
+    }
+    let clip = (total as f64 * AUTO_CLIP).floor() as u64;
+    for c in 0..3 {
+        let mut seen = 0u64;
+        let mut low = 0usize;
+        while low < 255 {
+            seen += counts[c][low];
+            if seen > clip {
+                break;
+            }
+            low += 1;
+        }
+        seen = 0;
+        let mut high = 255usize;
+        while high > 0 {
+            seen += counts[c][high];
+            if seen > clip {
+                break;
+            }
+            high -= 1;
+        }
+        if high <= low {
+            continue;
+        }
+        let span = (high - low) as f64;
+        matrix.m[c][c] = 255.0 / span;
+        matrix.offset[c] = -(low as f64) / span;
+    }
+    matrix
+}
+
+pub fn color_stage(edit: &ColorEdit, auto_m: Option<&ColorMatrix>) -> ColorStage {
+    let mut matrix = if edit.automatic {
+        auto_m.copied().unwrap_or_else(ColorMatrix::identity)
+    } else {
+        ColorMatrix::identity()
     };
-    (r + m, g + m, b + m)
+
+    let step = edit.adjust.matrix();
+    matrix.then(&step);
+
+    let mut step = edit.look.matrix();
+    step.mix((edit.strength.clamp(0, 100) as f64) / 100.0);
+    matrix.then(&step);
+
+    let mut levels = 0;
+    let mut threshold = 0;
+    let mut invert = false;
+
+    if edit.effects[Effect::Grayscale as usize] {
+        matrix.then(&ColorMatrix::grayscale());
+    }
+    if edit.effects[Effect::Posterize as usize] {
+        levels = edit.levels.clamp(LEVELS_MIN, LEVELS_MAX);
+    }
+    if edit.effects[Effect::BlackWhite as usize] {
+        threshold = edit.threshold.clamp(THRESHOLD_MIN, THRESHOLD_MAX);
+    }
+    if edit.effects[Effect::Invert as usize] {
+        if levels == 0 && threshold == 0 {
+            matrix.then(&ColorMatrix::invert());
+        } else {
+            invert = true;
+        }
+    }
+    ColorStage {
+        matrix,
+        levels,
+        threshold,
+        invert,
+    }
 }
 
-/// Apply colour adjustments to a whole image, returning a new image.
-pub fn apply_adjust(base: &RgbaImage, adj: &Adjust) -> RgbaImage {
-    if adj.is_identity() {
+/// Apply a stage to an image, returning a new image.
+pub fn color_apply(base: &RgbaImage, stage: &ColorStage) -> RgbaImage {
+    if stage.is_identity() {
         return base.clone();
     }
     let mut out = base.clone();
-    let brightness = adj.brightness / 100.0 * 0.5;
-    let contrast = 1.0 + adj.contrast / 100.0;
-    let saturation = 1.0 + adj.saturation / 100.0;
-    let warmth = adj.warmth / 100.0;
-    let tint = adj.tint / 100.0;
-    let gray = adj.grayscale / 100.0;
-    let sepia = adj.sepia / 100.0;
-    let levels = adj.posterize;
-    let post = |v: f32| -> f32 {
-        if levels >= 2 {
-            let n = (levels as f32 - 1.0).max(1.0);
-            (v.clamp(0.0, 1.0) * n).round() / n
-        } else {
-            v
+    let mut m = [[0.0f32; 3]; 3];
+    let mut offset = [0.0f32; 3];
+    for i in 0..3 {
+        offset[i] = stage.matrix.offset[i] as f32;
+        for j in 0..3 {
+            m[i][j] = stage.matrix.m[i][j] as f32;
         }
-    };
+    }
+    let slope = THRESHOLD_SLOPE;
+    let threshold_offset = 1.0f32 - slope * stage.threshold as f32 / 100.0;
     for p in out.pixels_mut() {
         let a = p[3];
-        let mut r = p[0] as f32 / 255.0;
-        let mut g = p[1] as f32 / 255.0;
-        let mut b = p[2] as f32 / 255.0;
-        r += brightness;
-        g += brightness;
-        b += brightness;
-        r = (r - 0.5) * contrast + 0.5;
-        g = (g - 0.5) * contrast + 0.5;
-        b = (b - 0.5) * contrast + 0.5;
-        r += warmth * 0.18;
-        b -= warmth * 0.18;
-        r += tint * 0.10;
-        b += tint * 0.10;
-        g -= tint * 0.18;
-        r = r.clamp(0.0, 1.0);
-        g = g.clamp(0.0, 1.0);
-        b = b.clamp(0.0, 1.0);
-        if adj.hue != 0.0 || adj.saturation != 0.0 {
-            let (h, s, v) = rgb_to_hsv(r, g, b);
-            let (nr, ng, nb) = hsv_to_rgb(h + adj.hue, (s * saturation).clamp(0.0, 1.0), v);
-            r = nr;
-            g = ng;
-            b = nb;
+        if a == 0 {
+            continue;
         }
-        if gray > 0.0 {
-            let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            r += (l - r) * gray;
-            g += (l - g) * gray;
-            b += (l - b) * gray;
+        let inv_a = 1.0 / (a as f32 / 255.0);
+        let input = [p[0] as f32 / 255.0 * inv_a, p[1] as f32 / 255.0 * inv_a, p[2] as f32 / 255.0 * inv_a];
+        let mut value = [0.0f32; 3];
+        for i in 0..3 {
+            value[i] = (m[i][0] * input[0] + m[i][1] * input[1] + m[i][2] * input[2] + offset[i]).clamp(0.0, 1.0);
         }
-        if sepia > 0.0 {
-            let sr = (0.393 * r + 0.769 * g + 0.189 * b).min(1.0);
-            let sg = (0.349 * r + 0.686 * g + 0.168 * b).min(1.0);
-            let sb = (0.272 * r + 0.534 * g + 0.131 * b).min(1.0);
-            r += (sr - r) * sepia;
-            g += (sg - g) * sepia;
-            b += (sb - b) * sepia;
+        if stage.levels > 0 {
+            let levels = stage.levels as f32;
+            for v in value.iter_mut() {
+                let step = ((*v * levels).floor()).min(levels - 1.0).max(0.0);
+                *v = step / (levels - 1.0);
+            }
         }
-        if adj.invert {
-            r = 1.0 - r;
-            g = 1.0 - g;
-            b = 1.0 - b;
+        if stage.threshold > 0 {
+            let grey = (LUMA[0] as f32 * value[0] + LUMA[1] as f32 * value[1] + LUMA[2] as f32 * value[2]).clamp(0.0, 1.0);
+            let g = (slope * grey + threshold_offset).clamp(0.0, 1.0);
+            value = [g, g, g];
         }
-        r = post(r);
-        g = post(g);
-        b = post(b);
-        p[0] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-        p[1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-        p[2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-        p[3] = a;
+        if stage.invert {
+            for v in value.iter_mut() {
+                *v = 1.0 - *v;
+            }
+        }
+        for i in 0..3 {
+            p[i] = (value[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
     }
     out
+}
+
+/// Apply a full edit with an optional precomputed Auto matrix.
+pub fn apply_color_edit(base: &RgbaImage, edit: &ColorEdit, auto_m: Option<&ColorMatrix>) -> RgbaImage {
+    let stage = color_stage(edit, auto_m);
+    color_apply(base, &stage)
+}
+
+/// One 58x40 thumbnail of `base_small` with `look` applied over the other settings.
+pub fn color_look_thumb(base_small: &RgbaImage, edit: &ColorEdit, auto_m: Option<&ColorMatrix>, look: Look) -> RgbaImage {
+    let e = edit.for_look(look);
+    let stage = color_stage(&e, auto_m);
+    color_apply(base_small, &stage)
+}
+
+/// The small 116x80 (twice-size) centre-cropped cover copy of `base` that
+/// the Looks thumbnails are rendered from.
+pub fn color_thumb_source(base: &RgbaImage) -> RgbaImage {
+    const TW: u32 = 116;
+    const TH: u32 = 80;
+    let (w, h) = (base.width().max(1), base.height().max(1));
+    let scale = (TW as f64 / w as f64).max(TH as f64 / h as f64);
+    let crop_w = (TW as f64 / scale).min(w as f64);
+    let crop_h = (TH as f64 / scale).min(h as f64);
+    let x = ((w as f64 - crop_w) / 2.0).round() as u32;
+    let y = ((h as f64 - crop_h) / 2.0).round() as u32;
+    let cropped = image::imageops::crop_imm(base, x, y, (crop_w.round() as u32).clamp(1, w), (crop_h.round() as u32).clamp(1, h)).to_image();
+    image::imageops::resize(&cropped, TW, TH, image::imageops::FilterType::Triangle)
 }
 
 // ---------------------------------------------------------------------------
 // Transforms (crop / rotate / flip), annotations follow the picture
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn rotate_cw(base: &RgbaImage, shapes: &mut [Shape]) -> RgbaImage {
     let old_w = base.width();
     let old_h = base.height();
@@ -1032,30 +1456,100 @@ mod tests {
     }
 
     #[test]
-    fn identity_adjust_is_noop() {
+    fn identity_edit_is_noop() {
         let img = red_image(4, 4);
-        let out = apply_adjust(&img, &Adjust::default());
+        let out = apply_color_edit(&img, &ColorEdit::default(), None);
         assert_eq!(img.as_raw(), out.as_raw());
     }
 
     #[test]
-    fn invert_adjust_flips_channels_and_keeps_alpha() {
+    fn invert_effect_flips_channels_and_keeps_alpha() {
         let img = RgbaImage::from_pixel(2, 2, Rgba([0, 100, 255, 255]));
-        let mut adj = Adjust::default();
-        adj.invert = true;
-        let out = apply_adjust(&img, &adj);
+        let mut edit = ColorEdit::default();
+        edit.effects[Effect::Invert as usize] = true;
+        let out = apply_color_edit(&img, &edit, None);
         assert_eq!(out.get_pixel(0, 0).0, [255, 155, 0, 255]);
+        let clear = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
+        let out = apply_color_edit(&clear, &edit, None);
+        assert_eq!(out.get_pixel(0, 0).0, [0, 0, 0, 0]);
     }
 
     #[test]
     fn grayscale_keeps_channels_close() {
         let img = RgbaImage::from_pixel(2, 2, Rgba([200, 100, 50, 255]));
-        let mut adj = Adjust::default();
-        adj.grayscale = 100.0;
-        let out = apply_adjust(&img, &adj);
+        let mut edit = ColorEdit::default();
+        edit.effects[Effect::Grayscale as usize] = true;
+        let out = apply_color_edit(&img, &edit, None);
         let p = out.get_pixel(0, 0).0;
         assert!((p[0] as i32 - p[1] as i32).abs() <= 1);
         assert!((p[1] as i32 - p[2] as i32).abs() <= 1);
+    }
+
+    #[test]
+    fn invert_folds_into_matrix_without_pixel_effects() {
+        let mut edit = ColorEdit::default();
+        edit.effects[Effect::Invert as usize] = true;
+        let stage = color_stage(&edit, None);
+        assert!(!stage.invert, "invert should fold into the matrix alone");
+        edit.effects[Effect::Posterize as usize] = true;
+        let stage = color_stage(&edit, None);
+        assert!(stage.invert, "invert must run after posterize");
+        assert_eq!(stage.levels, 4);
+    }
+
+    #[test]
+    fn brightness_moves_mid_grey() {
+        let img = RgbaImage::from_pixel(1, 1, Rgba([128, 128, 128, 255]));
+        let mut edit = ColorEdit::default();
+        edit.adjust.brightness = 100.0;
+        let out = apply_color_edit(&img, &edit, None);
+        assert_eq!(out.get_pixel(0, 0).0, [255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn posterize_and_threshold_quantise() {
+        let img = RgbaImage::from_pixel(1, 1, Rgba([100, 170, 220, 255]));
+        let mut edit = ColorEdit::default();
+        edit.effects[Effect::Posterize as usize] = true;
+        edit.levels = 2;
+        let out = apply_color_edit(&img, &edit, None);
+        assert_eq!(out.get_pixel(0, 0).0, [0, 255, 255, 255]);
+        let mut edit = ColorEdit::default();
+        edit.effects[Effect::BlackWhite as usize] = true;
+        let out = apply_color_edit(&img, &edit, None);
+        let p = out.get_pixel(0, 0).0;
+        assert!(p[0] == p[1] && p[1] == p[2], "thresholded pixel should be grey, got {p:?}");
+        assert_eq!(p[0], 255);
+    }
+
+    #[test]
+    fn auto_matrix_stretches_range() {
+        let mut img = RgbaImage::new(4, 1);
+        img.put_pixel(0, 0, Rgba([40, 40, 40, 255]));
+        img.put_pixel(1, 0, Rgba([120, 120, 120, 255]));
+        img.put_pixel(2, 0, Rgba([200, 200, 200, 255]));
+        img.put_pixel(3, 0, Rgba([200, 200, 200, 255]));
+        let m = auto_matrix(&img);
+        assert!((m.m[0][0] - 255.0 / 160.0).abs() < 1e-6);
+        assert!((m.offset[0] + 40.0 / 160.0).abs() < 1e-6);
+        let mut edit = ColorEdit::default();
+        edit.automatic = true;
+        let out = apply_color_edit(&img, &edit, Some(&m));
+        assert_eq!(out.get_pixel(0, 0).0[0], 0);
+        assert_eq!(out.get_pixel(2, 0).0[0], 255);
+    }
+
+    #[test]
+    fn look_mixes_toward_identity() {
+        let img = RgbaImage::from_pixel(1, 1, Rgba([200, 80, 40, 255]));
+        let mut edit = ColorEdit::default();
+        edit.look = Look::Noir;
+        let full = color_apply(&img, &color_stage(&edit, None)).get_pixel(0, 0).0;
+        edit.strength = 0;
+        let none = color_apply(&img, &color_stage(&edit, None)).get_pixel(0, 0).0;
+        assert_eq!(none, [200, 80, 40, 255]);
+        assert_eq!(full[0], full[1]);
+        assert_eq!(full[1], full[2]);
     }
 
     #[test]
@@ -1151,6 +1645,7 @@ mod tests {
             a: pos2(0.0, 0.0),
             b: pos2(8.0, 8.0),
             block: 8,
+            style: BlurStyle::Pixelate,
         })];
         let out = render_to_rgba(&img, &shapes);
         let p = out.get_pixel(0, 0).0;

@@ -2,9 +2,9 @@
 name = "waytator"
 version = "0.1.0"
 edition = "2021"
-description = "Native Windows port of waytator: screenshot, annotate, edit"
+description = "Native Windows port of waytator: screenshot, annotate, edit (ported by https://github.com/vederl)"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/standers232-oss/PortWin-Waytator"
+repository = "https://github.com/vederl/PortWin-Waytator"
 
 [[bin]]
 name = "waytator"

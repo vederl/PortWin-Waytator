@@ -276,6 +276,17 @@ fn kill_process(pid: u32) -> bool {
     }
 }
 
+/// True while the ffmpeg recording process recorded in the state file is alive.
+pub fn recording_running() -> bool {
+    if let Some(state) = read_state() {
+        if process_alive(state.pid) {
+            return true;
+        }
+        let _ = std::fs::remove_file(state_path());
+    }
+    false
+}
+
 fn ffmpeg_version() -> Option<String> {
     let out = Command::new("ffmpeg")
         .arg("-version")

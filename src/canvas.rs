@@ -4,55 +4,63 @@ use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Key, Painter, Pos2, Rect, Stroke, StrokeKind, Ui,
 };
 
-use crate::app::{DragMode, DragState, EditorDoc, WaytatorApp};
+use crate::app::{DragMode, DragState, EditorDoc, TransformAction, WaytatorApp};
 use crate::document::*;
 
 impl WaytatorApp {
-    fn new_shape_kind(&self, tool: Tool, a: Pos2, b: Pos2) -> ShapeKind {
-        let fill = if self.fill_enabled { Some(self.fill_color) } else { None };
+    fn new_shape_kind(&self, tool: Tool, a: Pos2, b: Pos2, width: f32) -> ShapeKind {
+        let fill = self.fill_opt();
+        let color = self.color;
         match tool {
             Tool::Rectangle => ShapeKind::Rectangle {
                 a,
                 b,
-                stroke: self.color,
-                width: self.width,
+                stroke: color,
+                width,
                 fill,
             },
             Tool::Circle => ShapeKind::Circle {
                 a,
                 b,
-                stroke: self.color,
-                width: self.width,
+                stroke: color,
+                width,
                 fill,
             },
             Tool::Line => ShapeKind::Line {
                 a,
                 b,
-                color: self.color,
-                width: self.width,
+                color,
+                width,
             },
             Tool::Arrow => ShapeKind::Arrow {
                 a,
                 b,
-                color: self.color,
-                width: self.width,
+                color,
+                width,
             },
-            Tool::Blur => ShapeKind::Blur {
-                a,
-                b,
-                block: (self.width * 1.6).clamp(8.0, 64.0) as u32,
-            },
+            Tool::Blur => {
+                let block = match self.blur_style {
+                    BlurStyle::Pixelate => (width * 0.5).clamp(4.0, 48.0),
+                    BlurStyle::Blur => (width * 0.6).clamp(4.0, 64.0),
+                };
+                ShapeKind::Blur {
+                    a,
+                    b,
+                    block: block.round() as u32,
+                    style: self.blur_style,
+                }
+            }
             _ => ShapeKind::Line {
                 a,
                 b,
-                color: self.color,
-                width: self.width,
+                color,
+                width,
             },
         }
     }
 
     fn erase_at(&mut self, idx: usize, cur: Pos2) {
-        let radius = (self.width * 1.2).max(8.0);
+        let radius = (self.width_for(Tool::Eraser) * 0.6).max(5.0);
         let doc = &mut self.docs[idx];
         let hits: Vec<usize> = doc
             .shapes
@@ -89,11 +97,13 @@ impl WaytatorApp {
         idx: usize,
         canvas: Rect,
         resp: &egui::Response,
+        chrome_rects: &[Rect],
     ) {
         if idx >= self.docs.len() || self.text_edit.is_some() {
+            self.color_compare_canvas = false;
             return;
         }
-        let (pointer_pos, pressed, released, down, middle_down, secondary_pressed, shift, space, delta, hovered) =
+        let (pointer_pos, pressed, released, down, middle_down, secondary_pressed, shift, space, delta) =
             ui.input(|i| {
                 (
                     i.pointer.interact_pos(),
@@ -105,9 +115,17 @@ impl WaytatorApp {
                     i.modifiers.shift,
                     i.key_down(Key::Space),
                     i.pointer.delta(),
-                    resp.hovered(),
                 )
             });
+        // Floating pills, popovers and menus swallow pointer input even where
+        // their children are not interactive.
+        let over_chrome = pointer_pos
+            .map(|p| chrome_rects.iter().any(|r| r.contains(p)))
+            .unwrap_or(false);
+        let hovered = pointer_pos.map(|p| canvas.contains(p)).unwrap_or(false) && !over_chrome;
+
+        // In the Color tool, holding the mouse on the canvas compares with the original.
+        self.color_compare_canvas = self.tool == Tool::Color && down && hovered;
 
         // Fit-to-window request.
         {
@@ -241,14 +259,14 @@ impl WaytatorApp {
                             let kind = if highlighter {
                                 ShapeKind::Highlighter {
                                     points: vec![start],
-                                    color: self.color,
-                                    width: self.width * 3.0,
+                                    color: self.marker_color,
+                                    width: self.width_for(Tool::Highlighter),
                                 }
                             } else {
                                 ShapeKind::Brush {
                                     points: vec![start],
                                     color: self.color,
-                                    width: self.width,
+                                    width: self.width_for(Tool::Brush),
                                 }
                             };
                             let doc = &mut self.docs[idx];
@@ -276,7 +294,8 @@ impl WaytatorApp {
                             self.erase_at(idx, start);
                         }
                         Tool::Rectangle | Tool::Circle | Tool::Line | Tool::Arrow | Tool::Blur => {
-                            let kind = self.new_shape_kind(self.tool, start, start);
+                            let width = self.width_for(self.tool);
+                            let kind = self.new_shape_kind(self.tool, start, start, width);
                             let doc = &mut self.docs[idx];
                             doc.push_undo();
                             doc.shapes.push(Shape::new(kind));
@@ -292,7 +311,7 @@ impl WaytatorApp {
                             });
                         }
                         Tool::Text => {
-                            let size = (self.width * 6.0).clamp(16.0, 240.0);
+                            let size = self.width_for(Tool::Text);
                             let doc = &mut self.docs[idx];
                             doc.push_undo();
                             doc.shapes.push(Shape::new(ShapeKind::Text {
@@ -306,7 +325,7 @@ impl WaytatorApp {
                             self.selected = Some(shape_idx);
                             self.start_text_edit(idx, shape_idx, String::new(), None);
                         }
-                        Tool::Color => {}
+                        Tool::Ocr | Tool::Color => {}
                     }
                 }
             }
@@ -424,11 +443,15 @@ impl WaytatorApp {
                         }
                     }
                     DragMode::Crop { .. } => {
-                        let doc = &mut self.docs[idx];
-                        if let Some(r) = doc.crop_rect {
-                            if r.width() < 2.0 || r.height() < 2.0 {
-                                doc.crop_rect = None;
-                            }
+                        // Upstream crops straight away when the drag ends.
+                        let valid = match self.docs[idx].crop_rect {
+                            Some(r) => r.width() >= 2.0 && r.height() >= 2.0,
+                            None => false,
+                        };
+                        if valid {
+                            self.apply_transform(idx, TransformAction::Crop);
+                        } else {
+                            self.docs[idx].crop_rect = None;
                         }
                     }
                     _ => {}
@@ -538,7 +561,7 @@ fn draw_shape_preview(painter: &Painter, doc: &EditorDoc, canvas: Rect, shape: &
                 );
             }
         }
-        ShapeKind::Blur { a, b, block } => {
+        ShapeKind::Blur { a, b, block, .. } => {
             for (tr, c) in mosaic_tiles(&doc.base, *a, *b, *block) {
                 let sr = Rect::from_two_pos(map(tr.min), map(tr.max));
                 painter.rect_filled(sr, CornerRadius::ZERO, c);
@@ -559,13 +582,15 @@ impl WaytatorApp {
         // Soft frame around the picture.
         painter.rect_filled(image_rect.expand(6.0), CornerRadius::same(2), Color32::from_black_alpha(70));
 
-        let compare = ui.input(|i| i.key_down(Key::Backslash));
-        let use_adjust = self.tool == Tool::Color
-            && self.adjust_doc == Some(idx)
-            && !self.adjust.is_identity()
+        let compare = ui.input(|i| i.key_down(Key::Backslash))
+            || self.color_compare_hold
+            || self.color_compare_canvas;
+        let use_color_preview = self.tool == Tool::Color
+            && self.color_doc == Some(idx)
+            && !self.color_edit.is_default()
             && !compare;
-        let tex = if use_adjust {
-            self.adjust_tex.as_ref().or(doc.texture.as_ref())
+        let tex = if use_color_preview {
+            self.color_tex.as_ref().or(doc.texture.as_ref())
         } else {
             doc.texture.as_ref()
         };
@@ -645,16 +670,6 @@ impl WaytatorApp {
             }
         }
 
-        // Colour preview badge.
-        if use_adjust {
-            painter.text(
-                pos2(canvas.min.x + 12.0, canvas.min.y + 10.0),
-                Align2::LEFT_TOP,
-                "Preview \u{2014} hold \\ to compare, Enter to apply",
-                FontId::proportional(14.0),
-                Color32::from_rgb(255, 214, 102),
-            );
-        }
     }
 }
 

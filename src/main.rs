@@ -3,8 +3,12 @@
 mod app;
 mod canvas;
 mod capture;
+mod colorpanel;
 mod document;
+mod icons;
+mod overlay;
 mod platform;
+mod ui;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -310,8 +314,11 @@ fn load_app_icon() -> Option<Arc<egui::IconData>> {
 
 fn launch_editor(initial: Option<InitialDoc>, console: bool) -> i32 {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1280.0, 820.0])
-        .with_min_inner_size([900.0, 560.0])
+        .with_inner_size([1120.0, 760.0])
+        .with_min_inner_size([620.0, 420.0])
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_transparent(false)
         .with_title("waytator")
         .with_app_id("dev.faetalize.waytator.win");
     if let Some(icon) = load_app_icon() {
